@@ -129,6 +129,13 @@ extern void _PyMem_AbandonDelayed(PyThreadState *tstate);
 // On interpreter shutdown, frees all delayed free requests.
 extern void _PyMem_FiniDelayed(PyInterpreterState *interp);
 
+// Free every empty page parked on each thread's page_list that has reached its
+// QSBR goal
+extern void _PyMem_FreeParkedQSBRPages(PyInterpreterState *interp);
+
+// Experimental: collect all threads' mimalloc heaps (world must be stopped).
+extern void _PyMem_mi_CollectAllThreads(PyInterpreterState *interp);
+
 #ifdef __cplusplus
 }
 #endif

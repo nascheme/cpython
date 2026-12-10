@@ -277,6 +277,9 @@ size_t      _mi_bin(size_t size);                      // for stats
 void        _mi_heap_init(mi_heap_t* heap, mi_tld_t* tld, mi_arena_id_t arena_id, bool noreclaim, uint8_t tag);
 void        _mi_heap_destroy_pages(mi_heap_t* heap);
 void        _mi_heap_collect_abandon(mi_heap_t* heap);
+void        _mi_heap_collect_foreign(mi_heap_t* heap, bool force);  // CPython
+void        _mi_heap_collect_purge(mi_heap_t* heap, bool force);    // CPython
+void        _mi_heap_purge_segments(mi_heap_t* heap);               // CPython
 void        _mi_heap_set_default_direct(mi_heap_t* heap);
 bool        _mi_heap_memid_is_suitable(mi_heap_t* heap, mi_memid_t memid);
 void        _mi_heap_unsafe_destroy_all(mi_heap_t* heap);

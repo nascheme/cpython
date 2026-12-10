@@ -197,6 +197,40 @@ void _mi_heap_collect_abandon(mi_heap_t* heap) {
   mi_heap_collect_ex(heap, MI_ABANDON);
 }
 
+// CPython: collect a heap that may be owned by another thread.  The caller
+// must guarantee the owner is not using the heap (e.g. the world is
+// stopped).  Unlike mi_heap_collect_ex(), this does not reclaim abandoned
+// segments into the calling thread or touch the calling thread's heaps.
+void _mi_heap_collect_foreign(mi_heap_t* heap, bool force) {
+  if (heap==NULL || !mi_heap_is_initialized(heap)) return;
+  mi_collect_t collect = (force ? MI_FORCE : MI_NORMAL);
+  _mi_heap_delayed_free_partial(heap);
+  _mi_heap_collect_retired(heap, force);
+  // note: the caller drains the owner's QSBR page list afterwards
+  mi_heap_visit_pages(heap, &mi_heap_page_collect, force, &collect, NULL);
+}
+
+static bool mi_heap_page_purge_segment(mi_heap_t* heap, mi_page_queue_t* pq, mi_page_t* page, void* arg1, void* arg2) {
+  MI_UNUSED(heap); MI_UNUSED(pq); MI_UNUSED(arg1); MI_UNUSED(arg2);
+  _mi_segment_collect(_mi_page_segment(page), true);
+  return true;
+}
+
+// CPython: force the delayed purges of the segments holding `heap`'s pages.
+// Same ownership requirement as _mi_heap_collect_foreign().
+void _mi_heap_purge_segments(mi_heap_t* heap) {
+  if (heap==NULL || !mi_heap_is_initialized(heap)) return;
+  mi_heap_visit_pages(heap, &mi_heap_page_purge_segment, true, NULL, NULL);
+}
+
+// CPython: free empty abandoned segments and purge (decommit) freed arena
+// memory, without reclaiming in-use abandoned segments.
+void _mi_heap_collect_purge(mi_heap_t* heap, bool force) {
+  if (heap==NULL || !mi_heap_is_initialized(heap)) return;
+  _mi_abandoned_collect(heap, force, &heap->tld->segments);
+  _mi_arenas_collect(force);
+}
+
 void mi_heap_collect(mi_heap_t* heap, bool force) mi_attr_noexcept {
   mi_heap_collect_ex(heap, (force ? MI_FORCE : MI_NORMAL));
 }

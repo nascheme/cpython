@@ -2106,6 +2106,8 @@ gc_collect_internal(PyInterpreterState *interp, struct collection_state *state, 
 
     process_delayed_frees(interp, state);
 
+    _PyMem_FreeParkedQSBRPages(interp);
+
     #ifdef GC_ENABLE_MARK_ALIVE
     // If gc.freeze() was used, it seems likely that doing this "mark alive"
     // pass will not be a performance win.  Typically the majority of alive
@@ -2289,6 +2291,29 @@ gc_collect_main(PyThreadState *tstate, int generation, _PyGC_Reason reason)
     // Clear the current thread's free-list again.
     _PyThreadStateImpl *tstate_impl = (_PyThreadStateImpl *)tstate;
     _PyObject_ClearFreeLists(&tstate_impl->freelists, 0);
+
+    // Experimental (gh-158972): on explicit gc.collect(), collect every
+    // thread's mimalloc heaps so memory freed on behalf of idle threads can
+    // be reused or returned to the OS.  Enabled by PYTHON_GC_MI_COLLECT=1.
+    if (reason == _Py_GC_REASON_MANUAL) {
+        const char *env = getenv("PYTHON_GC_MI_COLLECT");
+        if (env != NULL && (env[0] == '1' || env[0] == '2')) {
+            PyTime_t t0, t1, t2, t3;
+            (void)PyTime_PerfCounterRaw(&t0);
+            _PyEval_StopTheWorld(interp);
+            (void)PyTime_PerfCounterRaw(&t1);
+            _PyMem_mi_CollectAllThreads(interp);
+            (void)PyTime_PerfCounterRaw(&t2);
+            _PyEval_StartTheWorld(interp);
+            (void)PyTime_PerfCounterRaw(&t3);
+            if (env[0] == '2') {
+                // TEMP instrumentation: stop, collect, start, total (us)
+                fprintf(stderr, "mi_collect_us %.1f %.1f %.1f %.1f\n",
+                        (t1 - t0) / 1e3, (t2 - t1) / 1e3,
+                        (t3 - t2) / 1e3, (t3 - t0) / 1e3);
+            }
+        }
+    }
 
     if (_PyErr_Occurred(tstate)) {
         if (reason == _Py_GC_REASON_SHUTDOWN) {

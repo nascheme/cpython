@@ -224,16 +224,26 @@ _PyMem_mi_page_reclaimed(mi_page_t *page)
 #endif
 }
 
-static void
-_PyMem_mi_heap_collect_qsbr(mi_heap_t *heap)
-{
 #ifdef Py_GIL_DISABLED
-    if (!heap->page_use_qsbr) {
+// Free the empty pages on `target`'s QSBR page list whose QSBR goal has been
+// reached.
+//
+// `cur` must be the calling thread's state: _Py_qsbr_poll() must be called
+// with the caller's own QSBR state. The goals themselves are global, so `cur`
+// can check pages parked by any thread.
+//
+// `target` is the thread whose page list is drained. It must be `cur`, or a
+// thread that is suspended (e.g., during a stop-the-world pause), because
+// _mi_page_free() modifies the heap and segment state of the thread that owns
+// the page.
+static void
+_PyMem_mi_collect_tstate_page_list(_PyThreadStateImpl *cur, _PyThreadStateImpl *target)
+{
+    if (!_Py_atomic_load_int(&target->mimalloc.initialized)) {
+        // The thread may not have called tstate_mimalloc_bind() yet.
         return;
     }
-
-    _PyThreadStateImpl *tstate = (_PyThreadStateImpl *)_PyThreadState_GET();
-    struct llist_node *head = &tstate->mimalloc.page_list;
+    struct llist_node *head = &target->mimalloc.page_list;
     if (llist_empty(head)) {
         return;
     }
@@ -247,13 +257,26 @@ _PyMem_mi_heap_collect_qsbr(mi_heap_t *heap)
             continue;
         }
 
-        if (!_Py_qsbr_poll(tstate->qsbr, page->qsbr_goal)) {
+        if (!_Py_qsbr_poll(cur->qsbr, page->qsbr_goal)) {
             return;
         }
 
         _PyMem_mi_page_clear_qsbr(page);
         _mi_page_free(page, mi_page_queue_of(page), false);
     }
+}
+#endif
+
+static void
+_PyMem_mi_heap_collect_qsbr(mi_heap_t *heap)
+{
+#ifdef Py_GIL_DISABLED
+    if (!heap->page_use_qsbr) {
+        return;
+    }
+
+    _PyThreadStateImpl *tstate = (_PyThreadStateImpl *)_PyThreadState_GET();
+    _PyMem_mi_collect_tstate_page_list(tstate, tstate);
 #endif
 }
 
@@ -1686,6 +1709,60 @@ _PyMem_FiniDelayed(PyInterpreterState *interp)
         PyMem_Free(buf);
     }
 }
+
+#ifdef Py_GIL_DISABLED
+void
+_PyMem_FreeParkedQSBRPages(PyInterpreterState *interp)
+{
+    _PyThreadStateImpl *tstate = (_PyThreadStateImpl *) _PyThreadState_GET();
+    _Py_FOR_EACH_TSTATE_BEGIN(interp, p) {
+        _PyMem_mi_collect_tstate_page_list(tstate, (_PyThreadStateImpl *) p);
+    }
+    _Py_FOR_EACH_TSTATE_END(interp);
+}
+
+// Experimental (gh-158972): collect every thread's mimalloc heaps.  Merges
+// cross-thread frees (xthread_free), frees retired and QSBR-parked empty
+// pages, and purges freed memory back to the OS.  The world must be stopped
+// so that no other thread uses its heaps.
+void
+_PyMem_mi_CollectAllThreads(PyInterpreterState *interp)
+{
+    _PyThreadStateImpl *cur = (_PyThreadStateImpl *)_PyThreadState_GET();
+    _Py_FOR_EACH_TSTATE_BEGIN(interp, p) {
+        _PyThreadStateImpl *ts = (_PyThreadStateImpl *)p;
+        if (!_Py_atomic_load_int(&ts->mimalloc.initialized)) {
+            continue;
+        }
+        for (int i = 0; i < _Py_MIMALLOC_HEAP_COUNT; i++) {
+            _mi_heap_collect_foreign(&ts->mimalloc.heaps[i], true);
+        }
+    }
+    _Py_FOR_EACH_TSTATE_END(interp);
+
+    // Pages emptied above were parked with a QSBR goal that no thread has
+    // reached yet.  Other threads are stopped (offline), so advancing and
+    // passing a quiescent state here makes the goals reachable now, as
+    // process_delayed_frees() does.
+    _Py_qsbr_advance(&interp->qsbr);
+    _Py_qsbr_quiescent_state(cur->qsbr);
+
+    _Py_FOR_EACH_TSTATE_BEGIN(interp, p) {
+        _PyThreadStateImpl *ts = (_PyThreadStateImpl *)p;
+        if (!_Py_atomic_load_int(&ts->mimalloc.initialized)) {
+            continue;
+        }
+        _PyMem_mi_collect_tstate_page_list(cur, ts);
+        // Pages freed above only scheduled their segment purges.
+        for (int i = 0; i < _Py_MIMALLOC_HEAP_COUNT; i++) {
+            _mi_heap_purge_segments(&ts->mimalloc.heaps[i]);
+        }
+    }
+    _Py_FOR_EACH_TSTATE_END(interp);
+    _mi_heap_collect_purge(&cur->mimalloc.heaps[_Py_MIMALLOC_HEAP_MEM], true);
+}
+#endif
+
 
 /**************************/
 /* the "object" allocator */
